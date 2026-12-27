@@ -6,7 +6,7 @@ def evaluate(split):
     file='results.jsonl' if split=='test' else 'dev.jsonl'
     with open(file,'w',encoding='utf8') as out:
         for q in questions:
-            for m in ['classic-rag','harness-rag']:
+            for m in MODES:
                 r=run(q['question'],m)
                 out.write(json.dumps(dict(id=q['id'],**r),ensure_ascii=False)+'\n')
                 out.flush()

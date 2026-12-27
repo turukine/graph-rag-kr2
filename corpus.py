@@ -10,23 +10,32 @@ def key(s):
     return ' '.join(s.casefold().split())
 def uid(s):
     return hashlib.sha256(key(s).encode()).hexdigest()[:14]
-def build(kb):
-    facts=defaultdict(lambda:defaultdict(list))
-    for line in Path(kb).read_text(encoding='utf8').splitlines():
-        title,rel,obj=[' '.join(x.split()) for x in line.split('|')]
-        if obj not in facts[title][rel]:
-            facts[title][rel].append(obj)
-    docs={}
-    for title,f in facts.items():
-        if not (len(f['directed_by'])==len(f['release_year'])==1 and f['has_genre'] and f['starred_actors'] and f['written_by']): continue
-        if any(';' in x or '«' in x or '»' in x for x in [title]+sum(f.values(),[])):continue
-        paragraphs=[f"Фильм «{title}» вышел в {f['release_year'][0]} году. Режиссёр картины — {f['directed_by'][0]}.",
-                    f"Жанры фильма «{title}» — {'; '.join(f['has_genre'])}. В главных ролях — {'; '.join(f['starred_actors'])}.",
-                    f"Над сценарием фильма «{title}» работали — {'; '.join(f['written_by'])}."]
-        docs.setdefault(uid(title),dict(id=uid(title),title=title,text='\n\n'.join(paragraphs),source='https://huggingface.co/datasets/camazlucas/MetaQA/blob/f83854092893610686ab19f2038c039afa9bc643/kb/kb.txt',lookup=title+'|'))
-        if sum(len(d['text']) for d in docs.values())>=360000: break
-    dump('corpus.jsonl',docs.values())
-if __name__=='__main__':
-    import sys
-    build(sys.argv[1])
-
+def build():
+    from collect import parse,urllib
+    docs=[]
+    for i,name in enumerate(Path('pages.txt').read_text(encoding='utf8').splitlines()):
+        html=Path(f'html/{i}.html').read_text(encoding='utf8')
+        info,paras=parse(html)
+        title=re.sub(r' \([^)]*\)$','',name.replace('_',' '))
+        director=info['Directed by']
+        year=re.search(r'(?:19|20)\d\d',next(v for k,v in info.items() if k.startswith('Release')))[0]
+        minutes=re.search(r'\d+',info['Running time'])[0]
+        text=[f'Фильм «{title}» вышел в {year} году. Режиссёр картины — {director}.',
+              f'Хронометраж фильма «{title}» — {minutes} мин.']
+        for p in paras:
+            if sum(map(len,text))>=9000:break
+            while len(p)>750:
+                pos=p.rfind('. ',0,740)+1
+                if pos<200:pos=p.rfind(' ',0,740)
+                text.append(p[:pos])
+                p=p[pos:].strip()
+            if p:text.append(p)
+        source='https://en.wikipedia.org/wiki/'+urllib.parse.quote(name)
+        rev=re.search(r'"wgRevisionId":(\d+)|Special:Redirect/revision/(\d+)',html)
+        if rev:source='https://en.wikipedia.org/w/index.php?oldid='+str(rev[1] or rev[2])
+        if Path('sources.json').exists():source=json.loads(Path('sources.json').read_text(encoding='utf8'))[name]
+        docs.append(dict(id=uid(title),title=title,text='\n\n'.join(text),source=source,lookup=name))
+    assert len({d['id'] for d in docs})==len(docs)==42
+    dump('corpus.jsonl',docs)
+    print(len(docs),sum(len(d['text']) for d in docs))
+if __name__=='__main__':build()

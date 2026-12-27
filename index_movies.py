@@ -19,13 +19,11 @@ def extract():
                 year,director=re.fullmatch(r'Фильм «.+?» вышел в (\d+) году\. Режиссёр картины — (.+)\.',p).groups()
                 values={'year':year,'director':director}
             elif n==2:
-                genre,actor=re.fullmatch(r'Жанры фильма «.+?» — (.+)\. В главных ролях — (.+)\.',p).groups()
-                values={'genre':genre,'actor':actor}
-            else:
-                values={'writer':p.rsplit(' — ',1)[1][:-1]}
+                values={'minutes':re.search(r'— (\d+) мин',p)[1]}
+            else:continue
             for rel,items in values.items():
                 for label in items.split('; '):
-                    kind=rel if rel in ['year','genre'] else 'person'
+                    kind=rel if rel in ['year','minutes'] else 'person'
                     node=kind+':'+key(label)
                     graph.add_node(node,name=label,kind=kind)
                     graph.add_edge(film,node,key=rel,rel=rel,sid=sid)

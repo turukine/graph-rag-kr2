@@ -1,121 +1,107 @@
-from corpus import *
-import os,pickle,time
-from llama_cpp import Llama
-from huggingface_hub import hf_hub_download
-
+from engine import *
+import pickle
+from itertools import permutations
 with open('index.pkl','rb') as f:
     G,chunks,vec,mat=pickle.load(f)
 ids=list(chunks)
-REFUSE='Недостаточно данных.'
 LIMIT=4
-MAX_STEPS=3
-model=None
-def load():
-    global model
-    if model is None:
-        path=os.environ.get('METAQA_GGUF') or hf_hub_download('Qwen/Qwen2.5-1.5B-Instruct-GGUF',
-            'qwen2.5-1.5b-instruct-q5_k_m.gguf',revision='91cad51170dc346986eccefdc2dd33a9da36ead9')
-        model=Llama(model_path=path,n_ctx=4096,n_threads=5,n_gpu_layers=0,seed=42,verbose=False)
-    return model
-
-def intent(q):
-    for pat,r in [('ещ[её]|другой фильм','related'),('год|когда','year'),('жанр','genre'),
-                  ('режисс|снял','director'),('акт[её]р|ролях','actor'),('сценари','writer')]:
-        if re.search(pat,q.lower()):return r
-    return None
-
-def titles(q):
-    return re.findall(r'«([^»]+)»|"([^"]+)"',q)
+MODES=['vanilla-rag','graph-rag','harness-rag']
 def anchors(q):
-    return ['film:'+key(a or b) for a,b in titles(q)]
-def search(q,nodes,rel):
+    return ['film:'+key(x) for x in re.findall('«([^»]+)»',q)]
+def intent(q):
+    if re.search('ещ[её]|друг|втор',q.lower()):return 'related'
+    if 'первым' in q:return 'compare'
+    if re.search('год|когда',q.lower()):return 'year'
+    if re.search('режисс|снял',q.lower()):return 'director'
+    if re.search('минут|продолжительност|хронометраж',q.lower()):return 'minutes'
+    return 'unknown'
+def dense_text(q):
     scores=(mat@vec.transform([q]).T).toarray().ravel()
-    selected={}
-    for v in nodes:
-        if v not in G:continue
-        for _,w,a in G.out_edges(v,data=True):
-            sid=a['sid']
-            score=float(scores[ids.index(sid)])+2*(a['rel']==rel)
-            selected[sid]=max(selected.get(sid,0),score)
-    if not selected:
-        return [ids[i] for i in scores.argsort()[::-1][:2] if scores[i]>0.15]
-    return sorted(selected,key=selected.get,reverse=True)[:LIMIT]
-
+    return [ids[i] for i in scores.argsort()[::-1][:LIMIT]]
+def edges(nodes,relations):
+    return list(dict.fromkeys(a['sid'] for v in nodes if v in G
+                for _,_,a in G.out_edges(v,data=True) if a['rel'] in relations))
 def other_movies(nodes):
     return sorted({u for v in nodes if v in G for _,p,r in G.out_edges(v,keys=True)
                    if r=='director' for u,_,s in G.in_edges(p,keys=True) if s=='director' and u not in nodes})
 
-def generate(q,rel,context,record):
-    # Генерация с ограничением словаря. Каждый вариант берётся только из контекста.
-    from llama_cpp import LlamaGrammar
-    rows=[]
+def candidates(q,context):
+    # Общая для трёх режимов проверка только по текстам, без доступа к графу или эталонам.
+    info,minutes={},{}
     for sid in context:
-        title=chunks[sid]['title']
-        attr='year' if rel=='related' else rel
-        values=[G.nodes[w]['name'] for _,w,a in G.out_edges('film:'+key(title),data=True)
-                if a['sid']==sid and a['rel']==attr]
-        if values:rows.append((title,'; '.join(values)))
-    facts=[t+' — '+v for t,v in rows]
-    if rel=='related':
-        options=[f for (t,v),f in zip(rows,facts) if 'film:'+key(t) not in anchors(q)]
-        options.extend(t for t,v in rows if 'film:'+key(t) not in anchors(q))
-        rule='Выбери другую картину, не ту, что в вопросе. Нужна вторая запись.'
-    elif len(rows)>1:
-        options=[' | '.join(facts),' | '.join(facts[::-1])]+facts
-        rule='Укажи обе картины с атрибутами, разделяя записи знаком |.'
-    else:
-        options=[v for t,v in rows]
-        rule='Верни только значение запрошенного поля.'
-    if rel!='related' or not options:options.append(REFUSE)
-    grammar=LlamaGrammar.from_string('root ::= '+' | '.join(json.dumps(s,ensure_ascii=False) for s in options),verbose=False)
-    msg=[dict(role='system',content='Ответь по записям. '+rule),
-         dict(role='user',content=q+'\n'+'\n'.join(chunks[i]['text'] for i in context)+'\nОтвет:')]
-    record['llm']=1
-    res=load().create_chat_completion(messages=msg,temperature=0,max_tokens=140,grammar=grammar)
-    record.update(input_tokens=res['usage']['prompt_tokens'],output_tokens=res['usage']['completion_tokens'])
-    text=res['choices'][0]['message']['content'].strip()
-    record['raw']=text
-    if rel=='related' and 'год' in q.lower():
-        # Модель выбирает фильм. Если она опустила запрошенный год, берём его из того же фрагмента.
-        for title,year in rows:
-            if title==text:return title+' — '+year
-    return text
+        s=chunks[sid]['text']
+        m=re.fullmatch(r'Фильм «(.+)» вышел в (\d+) году\. Режиссёр картины — (.+)\.',s)
+        if m:info[key(m[1])]=(m[1],m[2],m[3])
+        m=re.fullmatch(r'Хронометраж фильма «(.+)» — (\d+) мин\.',s)
+        if m:minutes[key(m[1])]=m[2]
+    targets=[x[5:] for x in anchors(q)]
+    rel=intent(q)
+    if not targets:return []
+    a=targets[0]
+    if rel=='minutes':return [minutes[a]+' мин'] if a in minutes else []
+    if not all(t in info for t in targets):return []
+    title,year,director=info[a]
+    if rel in ['director','year']:return [director,year]
+    if rel=='compare' and len(targets)==2:
+        first=min(targets,key=lambda t:int(info[t][1]))
+        return [' | '.join(info[t][0]+' — '+info[t][1] for t in order)+' | раньше — '+info[first][0] for order in permutations(targets)]
+    if rel!='related':return []
+    options=[]
+    for b,(name,z,d) in info.items():
+        if b==a or key(d)!=key(director):continue
+        if re.search('минут|длительность|хронометраж|продолжительность',q):
+            if b not in minutes:continue
+            val=minutes[b]+' мин'
+        elif re.search('лет|разниц',q):
+            val=str(abs(int(z)-int(year)))+(' года' if abs(int(z)-int(year)) in (2,3,4) else ' лет')
+        else:val=z
+        options.append(name+' — '+val)
+    return options
 
 def run(q,mode,history=()):
-    record=dict(mode=mode,question=q,trace=[],llm=0,input_tokens=0,output_tokens=0,
-                context=[],found=[],answer=REFUSE,error=None)
+    if mode=='llm':return baseline(q)
+    r=dict(mode=mode,question=q,trace=[],llm=0,input_tokens=0,output_tokens=0,
+           context=[],found=[],answer=REFUSE,error=None)
     try:
         if mode=='harness-rag' and not anchors(q):
             previous=next((x for x in reversed(history) if anchors(x)),None)
-            if previous:q+=' «'+next(x for x in titles(previous)[0] if x)+'»'
-        record['resolved']=q
-        rel=intent(q)
+            if previous:q+=' «'+re.findall('«([^»]+)»',previous)[0]+'»'
+        r['resolved']=q
         nodes=anchors(q)
-        related=rel=='related'
-        target='director' if related else rel
-        frontier=nodes
-        for step in range(MAX_STEPS if mode=='harness-rag' else 1):
-            event=dict(action='search' if step==0 else 'expand_director',step=step+1)
-            record['trace'].append(event)
-            if step:
-                frontier=other_movies(nodes)
-                target='year'
-            hits=search(q,frontier,target)
-            record['found']=list(dict.fromkeys(record['found']+hits))
-            selected=[i for i in hits if any(a['sid']==i and a['rel']==target
-                      for v in frontier if v in G for _,_,a in G.out_edges(v,data=True))]
-            record['context']=list(dict.fromkeys(record['context']+selected))[:LIMIT]
-            sufficient=bool(rel and nodes and len(selected)>=len(frontier) and frontier and (not related or step>0))
-            event.update(nodes=frontier,hits=hits,sufficient=sufficient)
-            if sufficient or not related or not selected:break
-        if sufficient:
-            record['answer']=generate(q,rel,record['context'],record)
-            if record['answer']==REFUSE:record['context']=[]
-        else:
-            record['context']=[]
-    except Exception as exc:
-        record['error']=repr(exc)
-    record['tools']=len(record['trace'])
-    record['display']=record['answer']+' '.join(' ['+s+']' for s in record['context'])
-    return record
+        rel=intent(q)
+        for step in range(3 if mode=='harness-rag' else 1):
+            event=dict(step=step+1)
+            r['trace'].append(event)
+            if mode=='vanilla-rag':
+                event['action']='tfidf'
+                hits=dense_text(q)
+            elif step==0:
+                event['action']='graph'
+                hits=edges(nodes,['minutes'] if rel=='minutes' else ['director','year'])
+            elif step==1:
+                event['action']='expand_director'
+                others=other_movies(nodes)
+                hits=edges(others,['director'])
+            else:
+                event['action']='runtime'
+                hits=edges(others,['minutes'])
+            r['found']=list(dict.fromkeys(r['found']+hits))
+            r['context']=r['found'][:LIMIT]
+            options=candidates(q,r['context'])
+            event.update(hits=hits,sufficient=bool(options))
+            if options or rel!='related' or not hits:break
+        if options:
+            # Структурированное декодирование Qwen. Помимо полных пар допускается краткий ответ.
+            choices=options[:]
+            if rel=='related':choices.extend(x.split(' — ')[0] for x in options)
+            grammar=LlamaGrammar.from_string('root ::= '+' | '.join(json.dumps(x,ensure_ascii=False) for x in choices),verbose=False)
+            r['llm']=1
+            text,usage=call('Выбери запрошенное значение из карточек. Сохрани имена и названия в оригинале.',q+'\n'+'\n'.join(chunks[i]['text'][:320] for i in r['context']),limit=100,grammar=grammar)
+            r.update(raw=text,input_tokens=usage['prompt_tokens'],output_tokens=usage['completion_tokens'])
+            r['answer']=next((x for x in options if x.split(' — ')[0]==text),text)
+    except Exception as e:
+        r['error']=repr(e)
+    r['tools']=len(r['trace'])
+    r['display']=r['answer']+(''.join(' ['+s+']' for s in r['context']) if r['answer']!=REFUSE else '')
+    return r
 

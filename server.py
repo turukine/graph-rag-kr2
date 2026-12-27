@@ -1,7 +1,7 @@
 from http.server import BaseHTTPRequestHandler,HTTPServer
 import uuid
 from rag import *
-models=['classic-rag','harness-rag']
+models=['llm',*MODES]
 class Handler(BaseHTTPRequestHandler):
     def send(self,data,status=200,stream=False):
         self.send_response(status)
@@ -39,4 +39,5 @@ class Handler(BaseHTTPRequestHandler):
             self.send(dict(**common,object='chat.completion',choices=[dict(index=0,message=msg,finish_reason='stop')]))
 if __name__=='__main__':
     load()
-    HTTPServer(('127.0.0.1',8765),Handler).serve_forever()
+    HTTPServer((os.getenv('BIND_ADDRESS','127.0.0.1'),8765),Handler).serve_forever()
+
