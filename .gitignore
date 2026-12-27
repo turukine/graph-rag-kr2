@@ -1,0 +1,9 @@
+.venv/
+.ui/
+.env
+__pycache__/
+*.pyc
+*.pkl
+*.gguf
+.ipynb_checkpoints/
+webui-data/
